@@ -1,4 +1,5 @@
 import webbrowser
+from copy import deepcopy
 from PySide6.QtWidgets import QWidget, QGraphicsDropShadowEffect
 from PySide6.QtCore import Qt, QPoint, Signal
 from UI.bilidsetting import Ui_Form
@@ -15,6 +16,8 @@ class SettingWindow(QWidget, Ui_Form):
         self.setupUi(self)
         self.Move = False
         self.ins_dict = ins_dict
+        self.ts = None
+        self._closing = False
         self.edit_cookies.setPlainText(ins_dict["cookie"])
         self.cb_useProxy.setChecked(ins_dict["useProxy"])
         self.lineEdit.setText(ins_dict["Proxy"]["http"])
@@ -28,7 +31,7 @@ class SettingWindow(QWidget, Ui_Form):
         self.le_AuthPwd.setText(ins_dict['ProxyAuth']['pwd'])
         # 设置父窗口阻塞与窗口透明
         self.setWindowModality(Qt.ApplicationModal)
-        self.setWindowFlags(Qt.FramelessWindowHint)
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         # 设置鼠标动作位置
         self.m_Position = QPoint(0, 0)
@@ -72,38 +75,50 @@ class SettingWindow(QWidget, Ui_Form):
 
     # 定义关闭事件
     def closeEvent(self, QCloseEvent):
+        if self.ts is not None and self.ts.isRunning():
+            self._closing = True
+            self.btn_testProxy.setEnabled(False)
+            QCloseEvent.ignore()
+            return
         self._signal.emit({"code": 0})
+        QCloseEvent.accept()
 
     # ###################### BS Part ##########################
     # 测试代理函数
     def testProxy(self):
+        if self._closing or self.ts is not None:
+            return
         proxy_url = self.lineEdit.text()
         proxy_temp = {'http': proxy_url, 'https': proxy_url, }
         auth_tmp = None
-        if self.cb_useAuth:
+        if self.cb_useAuth.isChecked():
             auth_tmp = {
-                'usr': self.le_AuthUsr,
-                'pwd': self.le_AuthPwd
+                'usr': self.le_AuthUsr.text(),
+                'pwd': self.le_AuthPwd.text()
             }
         self.ts = checkProxy(proxy_temp, auth_tmp)
+        self.ts.setParent(self)
         self.lineEdit.setEnabled(False)
         self.btn_testProxy.setEnabled(False)
         self.btn_testProxy.setText("正在检测")
         self.ts._feedback.connect(self.proxy_catch)
+        self.ts.finished.connect(self._proxy_finished)
+        self.ts.finished.connect(self.ts.deleteLater)
         self.ts.start()
 
     # 确定设置函数
     def setConfig(self):
-        self.ins_dict["cookie"] = self.edit_cookies.toPlainText()
-        self.ins_dict["useProxy"] = self.cb_useProxy.isChecked()
+        candidate = deepcopy(self.ins_dict)
+        candidate["cookie"] = self.edit_cookies.toPlainText()
+        candidate["useProxy"] = self.cb_useProxy.isChecked()
         proxy_url = self.lineEdit.text()
-        self.ins_dict["Proxy"] = {'http': proxy_url, 'https': proxy_url, }
-        self.ins_dict["dl_err"] = self.dl_err.value()
-        self.ins_dict["chunk_size"] = self.chunk_size.value()
-        self.ins_dict["ProxyAuth"]["inuse"] = self.cb_useAuth.isChecked()
-        self.ins_dict["ProxyAuth"]["usr"] = self.le_AuthUsr.text()
-        self.ins_dict["ProxyAuth"]["pwd"] = self.le_AuthPwd.text()
-        self._signal.emit({"code": 1, "indict": self.ins_dict})
+        candidate["Proxy"] = {'http': proxy_url, 'https': proxy_url, }
+        candidate["dl_err"] = self.dl_err.value()
+        candidate["chunk_size"] = self.chunk_size.value()
+        candidate["ProxyAuth"]["inuse"] = self.cb_useAuth.isChecked()
+        candidate["ProxyAuth"]["usr"] = self.le_AuthUsr.text()
+        candidate["ProxyAuth"]["pwd"] = self.le_AuthPwd.text()
+        self._signal.emit({"code": 1, "indict": candidate})
         self.close()
 
     # 清空编辑框
@@ -130,14 +145,20 @@ class SettingWindow(QWidget, Ui_Form):
     # ########################## 槽函数 ################################
     # 代理地址测试线程槽函数
     def proxy_catch(self, in_dict):
+        if self._closing:
+            return
         if in_dict["code"] == 1:
             text_temp = "测试状态：成功 地区：" + in_dict["area"] + " IP:" + in_dict["ip"]
             self.lineEdit_test.setText(text_temp)
-            self.lineEdit.setEnabled(True)
-            self.btn_testProxy.setText("测试地址")
-            self.btn_testProxy.setEnabled(True)
         else:
             self.lineEdit_test.setText("测试状态：连接失败")
-            self.lineEdit.setEnabled(True)
-            self.btn_testProxy.setText("测试地址")
-            self.btn_testProxy.setEnabled(True)
+
+    def _proxy_finished(self):
+        if self._closing:
+            self.ts = None
+            self.close()
+            return
+        self.lineEdit.setEnabled(True)
+        self.btn_testProxy.setText("测试地址")
+        self.btn_testProxy.setEnabled(True)
+        self.ts = None

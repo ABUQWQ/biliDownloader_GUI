@@ -191,6 +191,8 @@ class biliWorker_interact(QThread):
 
     # 改变线程运行模式
     def change_method(self, mode: int, **kwargs):
+        if getattr(self, "isRunning", lambda: False)():
+            return False
         # 单节点探查模式
         self.model = mode
         if mode == 1:
@@ -240,7 +242,11 @@ class biliWorker_interact(QThread):
     # Interactive video initial information
     def Get_Init_Info(self, url):
         try:
+            if self._interrupted():
+                return 1, "节点探查已取消"
             source = parse_source(url, self.api_options)
+            if self._interrupted():
+                return 1, "节点探查已取消"
             media = get_media_info(source, self.api_options)
             if media.is_bangumi or not media.bvid or not media.cid:
                 raise ValueError("交互视频只支持普通 BV 视频")
@@ -254,6 +260,8 @@ class biliWorker_interact(QThread):
 
     # Judge the interactive video.
     def isInteract(self):
+        if self._interrupted():
+            return 1, "节点探查已取消"
         make_API = "https://api.bilibili.com/x/player/v2"
         param = {
             'cid': self.now_interact["cid"],
@@ -278,6 +286,8 @@ class biliWorker_interact(QThread):
 
     # Edge Choose Search
     def Get_Edge(self):
+        if self._interrupted():
+            return 1, "节点探查已取消"
         temp = {}
         make_API = "https://api.bilibili.com/x/stein/nodeinfo"
         param = {
@@ -302,6 +312,8 @@ class biliWorker_interact(QThread):
         if "edges" not in res["data"]:
             return 0, temp
         for ch in res["data"]["edges"]["choices"]:
+            if self._interrupted():
+                break
             temp[ch["option"]] = {}
             temp[ch["option"]]["cid"] = str(ch["cid"])
             temp[ch["option"]]["node_id"] = str(ch["node_id"])
@@ -337,7 +349,7 @@ class biliWorker_interact(QThread):
         }
         make_API = "https://api.bilibili.com/x/stein/nodeinfo"
         stack = [(root, self.now_interact["node_id"], 0, inword, None)]
-        while stack and self.recur_run:
+        while stack and self.recur_run and not self._interrupted():
             temp, node_id, depth, path_word, option_name = stack.pop()
             self.now_deep = depth
             if option_name is not None:
@@ -407,8 +419,13 @@ class biliWorker_interact(QThread):
     def kill_rthread(self):
         self.recur_run = False
 
+    def _interrupted(self):
+        return getattr(self, "isInterruptionRequested", lambda: False)()
+
     # Start Worker Thread
     def run(self) -> None:
+        if self._interrupted():
+            return
         if self.model == 0:
             res = self.interact_preinfo()
             if res[0]:
@@ -495,12 +512,18 @@ class BiliImgCache(QThread):
 
     # 运行自动缓存系统
     def runAutoImgCache(self):
+        if self.isInterruptionRequested():
+            return
         cache_cid_list = self.recur_dict2list(self.recur_dict, [])
         for cid in cache_cid_list:
+            if self.isInterruptionRequested():
+                break
             self.img_cache(cid)
 
     # 主线程启动
     def run(self) -> None:
         self.busy = True
-        self.runAutoImgCache()
-        self.busy = False
+        try:
+            self.runAutoImgCache()
+        finally:
+            self.busy = False

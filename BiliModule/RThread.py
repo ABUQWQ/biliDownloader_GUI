@@ -14,6 +14,7 @@ class RecurThreadWindow(QWidget, Ui_Form):
         super(RecurThreadWindow, self).__init__(parent)
         self.setupUi(self)
         self.Move = False
+        self._closing = False
         # 初始化信息
         self.mode = mode
         self.rtmodule = module
@@ -25,7 +26,7 @@ class RecurThreadWindow(QWidget, Ui_Form):
         self.plainTextEdit.setPlainText("")
         # 设置父窗口阻塞与窗口透明
         self.setWindowModality(Qt.ApplicationModal)
-        self.setWindowFlags(Qt.FramelessWindowHint)
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         # 设置鼠标动作位置
         self.m_Position = QPoint(0, 0)
@@ -65,6 +66,8 @@ class RecurThreadWindow(QWidget, Ui_Form):
 
     # 定义关闭事件
     def closeEvent(self, QCloseEvent):
+        self._closing = True
+        self.rtmodule.kill_rthread()
         self._RSignal.emit(self.feedback)
 
     # ###################### BS Part ##########################
@@ -92,6 +95,8 @@ class RecurThreadWindow(QWidget, Ui_Form):
 
     # 接收线程反馈字典
     def RTSlot_status(self, indic):
+        if self._closing:
+            return
         if indic['code'] == 0:
             self.label_5.setText(indic['node_id'])
             self.label_6.setText(str(indic['deep']))

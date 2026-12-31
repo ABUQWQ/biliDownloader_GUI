@@ -1,5 +1,6 @@
-import os, sys, re, json, subprocess
-from time import sleep
+import os, sys, re, json
+from pathlib import Path
+from threading import Event, Lock
 from PySide6.QtCore import QThread, Signal
 
 # 共享VIP Cookie预留（不使用请注释）
@@ -8,6 +9,8 @@ from PySide6.QtCore import QThread, Signal
 
 # 不使用共享VIP Cookie（不使用请取消注释）
 import requests as request
+from BiliWorker.media import mux, partial_path
+from BiliWorker.transfer import download_stream
 
 from BiliWorker.api_adapter import (
     DownloadError,
@@ -37,8 +40,12 @@ class biliWorker(QThread):
         super(biliWorker, self).__init__()
         self.run_model = model
         self.haveINFO = False
+        self._cancelled = Event()
+        self._paused = Event()
+        self._control_lock = Lock()
+        self._merging = False
         self.pauseprocess = False
-        self.subpON = False
+        self.merge_process = None
         self.killprocess = False
         self.index_url = args["Address"]
         self.d_list = args["DownList"]
@@ -91,6 +98,22 @@ class biliWorker(QThread):
         )
         self.current_media = None
 
+    @property
+    def pauseprocess(self):
+        return self._paused.is_set()
+
+    @pauseprocess.setter
+    def pauseprocess(self, value):
+        self._paused.set() if value else self._paused.clear()
+
+    @property
+    def killprocess(self):
+        return self._cancelled.is_set()
+
+    @killprocess.setter
+    def killprocess(self, value):
+        self._cancelled.set() if value else self._cancelled.clear()
+
 
     # 运行模式设置函数
     def model_set(self, innum):
@@ -98,23 +121,33 @@ class biliWorker(QThread):
 
     # 结束进程函数
     def close_process(self):
-        self.killprocess = True
-        self.pauseprocess = False
+        with self._control_lock:
+            if self.killprocess:
+                return
+            self.killprocess = True
+            self.pauseprocess = False
         self.business_info.emit("正在结束下载进程......")
 
     # 暂停下载进程函数
     def pause(self):
-        if self.subpON:
+        with self._control_lock:
+            if self.killprocess:
+                return False
+            merging = self._merging or self.merge_process is not None
+            if not merging:
+                self.pauseprocess = True
+        if merging:
             self.business_info.emit("视频正在合成，只能终止不能暂停")
             return False
-        else:
-            self.business_info.emit("下载已暂停")
-            self.pauseprocess = True
+        self.business_info.emit("下载已暂停")
 
     # 恢复下载进程函数
     def resume(self):
+        with self._control_lock:
+            if self.killprocess:
+                return
+            self.pauseprocess = False
         self.business_info.emit("下载已恢复")
-        self.pauseprocess = False
 
     # File name conflict replace
     def name_replace(self, name):
@@ -154,8 +187,14 @@ class biliWorker(QThread):
     # Searching Key Word
     def search_preinfo(self, index_url):
         try:
+            if self._stopped():
+                return 0, "", "", {}
             source = parse_source(index_url, self.api_options)
+            if self._stopped():
+                return 0, "", "", {}
             media = get_media_info(source, self.api_options)
+            if self._stopped():
+                return 0, "", "", {}
             streams = get_stream_options(media, self.api_options)
             self.current_media = media
             title, duration, download_data = legacy_detail(media, streams)
@@ -237,7 +276,11 @@ class biliWorker(QThread):
     # Search the list of Video download address.
     def search_videoList(self, index_url):
         try:
+            if self._stopped():
+                return 0, {}
             source = parse_source(index_url, self.api_options)
+            if self._stopped():
+                return 0, {}
             media = get_media_info(source, self.api_options)
             self.current_media = media
             current_page = next((page.index for page in media.pages if page.cid == media.cid), 1)
@@ -311,95 +354,20 @@ class biliWorker(QThread):
             print("[EXCEPTION]BiliWorker.main.biliWorker.show_preDetail:", e)
             return 0
 
-    # Download Stream function
+    def _stopped(self):
+        while self.pauseprocess and not self._cancelled.wait(0.1):
+            pass
+        return self.killprocess
+
     def d_processor(self, url_list, output_dir, output_file, dest):
-        for line in filter(None, url_list):
-            self.business_info.emit('使用线路：{}'.format(line.split("?")[0]))
-            try:
-                probe_headers = dict(self.second_headers)
-                probe_headers['range'] = 'bytes=0-0'
-                video_bytes = request.get(
-                    line,
-                    headers=probe_headers,
-                    stream=True,
-                    timeout=(5, 10),
-                    proxies=self.Proxy,
-                    auth=self.ProxyAuth
-                )
-                video_bytes.raise_for_status()
-                content_range = video_bytes.headers.get('Content-Range', '')
-                content_length = video_bytes.headers.get('Content-Length', '0')
-                vc_range = content_range.rsplit('/', 1)[-1] if '/' in content_range else content_length
-                total_size = int(vc_range or 0)
-                video_bytes.close()
-                if total_size <= 0:
-                    raise DownloadError('服务器没有返回有效的流长度')
-                self.business_info.emit("获取{}流范围为：{}".format(dest, vc_range))
-                self.business_info.emit('{}  文件大小：{} MB'.format(dest, round(total_size / 1024 / 1024, 4)))
-                existing_size = os.path.getsize(output_file) if os.path.exists(output_file) else 0
-                if existing_size > total_size:
-                    os.remove(output_file)
-                    existing_size = 0
-                proc = {"Max": total_size, "Now": existing_size, "finish": 0}
-                if existing_size == total_size:
-                    proc["finish"] = 1
-                    self.progr_bar.emit(proc)
-                    self.business_info.emit("{}已完成，跳过重复下载。".format(dest))
-                    return 0
-                err = 0
-                while err <= self.set_err:
-                    try:
-                        download_headers = dict(self.second_headers)
-                        download_headers['range'] = 'bytes={}-{}'.format(proc["Now"], total_size - 1)
-                        m4sv_bytes = request.get(
-                            line,
-                            headers=download_headers,
-                            stream=True,
-                            timeout=(5, 20),
-                            proxies=self.Proxy,
-                            auth=self.ProxyAuth
-                        )
-                        m4sv_bytes.raise_for_status()
-                        if proc["Now"] and m4sv_bytes.status_code == 200:
-                            proc["Now"] = 0
-                            if os.path.exists(output_file):
-                                os.remove(output_file)
-                        self.progr_bar.emit(proc)
-                        if not os.path.exists(output_dir):
-                            os.makedirs(output_dir)
-                        with open(output_file, 'ab') as f:
-                            for chunks in m4sv_bytes.iter_content(chunk_size=self.chunk_size):
-                                while self.pauseprocess:
-                                    sleep(1.5)
-                                    if self.killprocess:
-                                        return -1
-                                if chunks:
-                                    f.write(chunks)
-                                    proc["Now"] += len(chunks)
-                                    self.progr_bar.emit(proc)
-                                if self.killprocess:
-                                    m4sv_bytes.close()
-                                    return -1
-                        if proc["Now"] >= proc["Max"]:
-                            m4sv_bytes.close()
-                            break
-                        else:
-                            print("[INFO]BiliWorker.main.biliWorker.d_processor: Server Break Connection, "
-                                  "Re-Connecting...")
-                    except Exception as e:
-                        if not re.findall('10054', str(e), re.S):
-                            err += 1
-                        print("[EXCEPTION]BiliWorker.main.biliWorker.d_processor:", e, err)
-                if err > self.set_err:
-                    raise Exception('线路出错，切换线路。')
-                proc["finish"] = 1
-                self.progr_bar.emit(proc)
-                self.business_info.emit("{}成功！".format(dest))
-                return 0
-            except Exception as e:
-                print("[EXCEPTION]BiliWorker.main.biliWorker.d_processor:", e)
-                self.business_info.emit("{}出错：{}".format(dest, e))
-        return 1
+        result = download_stream(
+            url_list, output_file, headers=self.second_headers, proxies=self.Proxy, auth=self.ProxyAuth,
+            retries=self.set_err, chunk_size=self.chunk_size, stopped=self._stopped,
+            progress=self.progr_bar.emit, log=self.business_info.emit,
+        )
+        if result == 0:
+            self.business_info.emit(f"{dest}成功！")
+        return result
 
     # # 线程部署 -> List
     # def make_Thread_list(self, url: str, thread_num: int, byte_weight: int, tmp_dir) -> list:
@@ -512,199 +480,148 @@ class biliWorker(QThread):
     #                 os.remove(output_file)
     #     return 1
 
-    # FFMPEG Synthesis Function
-    def ffmpeg_synthesis(self, input_v, input_a, output_add):
-        if os.path.exists(output_add):
-            self.business_info.emit("文件：{}\n已存在。".format(output_add))
-            return -1
-        ffcommand = ""
-        if self.systemd == "win32":
-            ffpath = os.path.dirname(os.path.realpath(sys.argv[0]))
-            ffcommand = '"' + ffpath + '\\ffmpeg.exe" -i "' + \
-                        input_v + '" -i "' + \
-                        input_a + '" -strict unofficial -strict -2 -brand mp42 -c copy -y "' + output_add + '"'
-        elif self.systemd == "linux":
-            ffpath = os.path.dirname(os.path.realpath(sys.argv[0]))
-            ffcommand = '"' + ffpath + '/ffmpeg" -i "' + \
-                        input_v + '" -i "' + \
-                        input_a + '" -strict unofficial -strict -2 -brand mp42 -c copy -y "' + output_add + '"'
-        elif self.systemd == "darwin":
-            ffpath = os.path.dirname(os.path.realpath(sys.argv[0]))
-            ffcommand = '"' + ffpath + '/ffmpeg" -i "' + \
-                        input_v + '" -i "' + \
-                        input_a + '" -strict unofficial -strict -2 -brand mp42 -c copy -y "' + output_add + '"'
-        else:
-            self.business_info.emit("未知操作系统：无法确定FFMpeg命令。")
-            return -2
-        # 内测版专属
-        # self.business_info.emit('--------------------内测分割线--------------------')
-        # self.business_info.emit("操作系统：{}\nFFMPEG命令：{}".format(self.systemd, ffcommand))
-        # self.business_info.emit('--------------------内测分割线--------------------')
-        try:
-            self.subpON = True
-            temp = self.subp_GUIFollow(ffcommand)
-            if temp:
-                raise Exception(temp)
-            self.subpON = False
-            self.business_info.emit("视频合并完成！")
-            os.remove(input_v)
-            os.remove(input_a)
-        except Exception as e:
-            self.business_info.emit("视频合成失败：{}".format(e))
-            self.subpON = False
+    def _set_merge_process(self, process):
+        with self._control_lock:
+            self.merge_process = process
 
-    # Subprocess Progress of FFMPEG, RUN and Following Function
-    def subp_GUIFollow(self, ffcommand):
-        proc = {"Max": 100, "Now": 0, "finish": 2}
-        subp = subprocess.Popen(ffcommand, shell=True, stderr=subprocess.PIPE, stdin=subprocess.PIPE,
-                                encoding=sys.getfilesystemencoding())
-        self.business_info.emit('FFMPEG正在执行合成指令')
-        while True:
-            status = subp.poll()
-            if status is not None:
-                if status != 0:
-                    self.business_info.emit("FFMPEG运行出错，代码：{}".format(status))
-                    proc["finish"] = 1
-                    self.progr_bar.emit(proc)
-                    return status
-                else:
-                    proc["finish"] = 1
-                    self.progr_bar.emit(proc)
-                    return 0
-            if self.killprocess:
-                subp.stdin.write('q')
-            line = os.read(subp.stderr.fileno(), 1024)
-            if line:
-                # print(line)
-                sf = re.findall('Duration: ([\s\S]*?),', str(line), re.S)
-                cf = re.findall('time=([\s\S]*?) bitrate=', str(line), re.S)
-                if sf:
-                    temp = sf[0]
-                    temp = temp.split(".")[0].split(":")
-                    num = int(temp[0]) * 3600 + int(temp[1]) * 60 + int(temp[2])
-                    # print("视频总长：", num)
-                    proc["Max"] = num
-                if cf:
-                    temp = cf[0].split(".")[0].split(":")
-                    cnum = int(temp[0]) * 3600 + int(temp[1]) * 60 + int(temp[2])
-                    # print("当前进度", cnum)
-                    proc["Now"] = cnum
-                self.progr_bar.emit(proc)
+    def _begin_merge(self):
+        while not self._stopped():
+            with self._control_lock:
+                if self.killprocess:
+                    return False
+                if not self.pauseprocess:
+                    self._merging = True
+                    return True
+        return False
 
-    # For Download Single Video
-    def Download_single(self, index=""):
-        # Get video pre-detial
-        if index == "":
-            flag, video_name, _, down_dic = self.search_preinfo(self.index_url)
-            index = self.index_url
-        else:
-            flag, video_name, _, down_dic = self.search_preinfo(index)
-        # If we can access the video page
-        if flag:
+    def _fetch_track(self, target, media_id, stream, label):
+        if not stream or not any(stream[1]):
+            raise DownloadError(f"{label}流不可用")
+        partial = partial_path(target, media_id, stream)
+        result = self.d_processor(stream[1], str(target.parent), str(partial), label)
+        if result:
+            raise DownloadError(f"{label}失败")
+        return partial
+
+    def _download_video(self, directory, name, media_id, streams, duration, interactive=False):
+        target = directory / (name + ".mp4")
+        if target.exists():
+            if not target.is_file() or not target.stat().st_size:
+                raise DownloadError(f"输出位置已被占用：{target}")
+            return False
+        video = streams["video"].get(self.VQuality) or streams["video"].get(0)
+        audio = streams["audio"].get(self.AQuality) or streams["audio"].get(0)
+        video_target = directory / (name + "_video.m4s")
+        audio_target = directory / (name + "_audio.m4s")
+        video_part = self._fetch_track(video_target, media_id, video, "下载视频")
+        if self._stopped():
+            return False
+        audio_part = None
+        if audio and audio[1]:
+            audio_part = self._fetch_track(audio_target, media_id, audio, "下载音频")
+        if self._stopped():
+            return False
+        if self.synthesis and audio_part:
+            executable = Path(sys.argv[0]).resolve().with_name("ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
+            if not self._begin_merge():
+                return False
             try:
-                # Judge file whether exists
-                video_dir = self.output + '/' + video_name + '_video.m4s'
-                audio_dir = self.output + '/' + video_name + '_audio.m4s'
-                sym_video_dir = self.output + '/' + video_name + '.mp4'
-                if os.path.exists(sym_video_dir):
-                    self.business_info.emit("文件：{}\n已存在。".format(sym_video_dir))
-                    return -1
-                # self.business_info.emit("需要下载的视频：{}".format(video_name))
-                # Perform video stream length sniffing
-                self.second_headers['referer'] = index
-                video_item = down_dic["video"].get(self.VQuality) or down_dic["video"].get(0)
-                if not video_item or not video_item[1]:
-                    raise DownloadError("所选视频流不可用")
-                self.second_headers['range'] = video_item[2]
-                # Switch between main line and backup line(video).
-                if self.killprocess:
-                    return -2
-                a = self.d_processor(video_item[1], self.output, video_dir, "下载视频")
-                audio_item = down_dic["audio"].get(self.AQuality) or down_dic["audio"].get(0)
-                has_audio = bool(audio_item and audio_item[1])
-                b = 0
-                if has_audio:
-                    self.second_headers['range'] = audio_item[2]
-                    if self.killprocess:
-                        return -2
-                    b = self.d_processor(audio_item[1], self.output, audio_dir, "下载音频")
-                if a or b:
-                    return -3
-                # Merge audio and video (USE FFMPEG)
-                if self.killprocess:
-                    return -2
-                if self.synthesis and has_audio:
-                    self.business_info.emit('正在启动FFMPEG......')
-                    self.ffmpeg_synthesis(video_dir, audio_dir, sym_video_dir)
-                elif self.synthesis:
-                    os.rename(video_dir, sym_video_dir)
-            except Exception as e:
-                print("[EXCEPTION]BiliWorker.main.biliWorker.Download_single:", e)
+                self.business_info.emit("正在启动 FFmpeg......")
+                mux(executable, video_part, audio_part, target, duration, self._cancelled.is_set,
+                    self.progr_bar.emit, self._set_merge_process)
+            finally:
+                with self._control_lock:
+                    self._merging = False
+            if self.killprocess:
+                return False
+            self.business_info.emit("视频合并完成！")
+            for part in (video_part, audio_part):
+                try:
+                    part.unlink()
+                except OSError as error:
+                    self.business_info.emit(f"合成已完成，临时文件清理失败：{error}")
         else:
-            self.business_info.emit("下载失败：尚未找到源地址，请检查网站地址或充值大会员！")
+            self._save_track(video_part, target if self.synthesis or interactive else video_target)
+            if audio_part:
+                self._save_track(audio_part, audio_target)
+        return True
 
-    # For Download partition Video
+    def _save_track(self, partial, target):
+        if target.exists():
+            target = target.with_name(f"{target.stem}_{partial.stem.split('.')[-1]}{target.suffix}")
+            if target.exists():
+                raise FileExistsError(target)
+            self.business_info.emit(f"保留已有文件，另存至 {target}")
+        partial.rename(target)
+
+    def _run_batch(self, items, download):
+        succeeded = skipped = 0
+        failures = []
+        try:
+            for label, item in items:
+                if self._stopped():
+                    break
+                try:
+                    saved = download(item)
+                    if self.killprocess:
+                        break
+                    if saved:
+                        succeeded += 1
+                    else:
+                        skipped += 1
+                        self.business_info.emit(f"{label} 已存在，跳过")
+                except Exception as error:
+                    if self.killprocess:
+                        break
+                    failures.append(f"{label}：{error}")
+                    self.business_info.emit(f"下载失败，{failures[-1]}")
+        except Exception as error:
+            if not self.killprocess:
+                failures.append(f"任务列表：{error}")
+        finally:
+            status = "下载已终止" if self.killprocess else "下载结束"
+            summary = f"{status}，成功 {succeeded}，跳过 {skipped}，失败 {len(failures)}"
+            self.business_info.emit("\n".join([summary, *failures]))
+        return not self.killprocess and not failures
+
+    def Download_single(self, index):
+        found, name, duration, streams = self.search_preinfo(index)
+        if not found:
+            raise DownloadError("获取视频信息失败")
+        self.second_headers["referer"] = index
+        return self._download_video(Path(self.output), name, self.current_media.cid, streams, duration)
+
     def Download_List(self):
-        r_list = self.d_list
-        all_list = self.search_videoList(self.index_url)
-        preIndex = self.index_url.split("?")[0]
-        # print(all_list,r_list)
-        # print(preIndex)
-        if all_list[0] == 1:
-            if r_list[0] == 0:
-                for p in all_list[1]["pages"]:
-                    if self.killprocess:
-                        break
-                    self.Download_single(preIndex + "?p=" + str(p["page"]))
-            else:
-                listLEN = len(all_list[1]["pages"])
-                for i in r_list:
-                    if self.killprocess:
-                        break
-                    if i <= listLEN:
-                        self.Download_single(preIndex + "?p=" + str(i))
-                    else:
-                        continue
-            self.business_info.emit("列表视频下载进程结束！")
-        elif all_list[0] == 2:
-            if r_list[0] == 0:
-                for p in all_list[1]["pages"]:
-                    if self.killprocess:
-                        break
-                    target = p["link"] or "https://www.bilibili.com/bangumi/play/ep{}".format(p.get("ep_id"))
-                    self.Download_single(target)
-            else:
-                listLEN = len(all_list[1]["pages"])
-                for i in r_list:
-                    if self.killprocess:
-                        break
-                    if i <= listLEN:
-                        page = all_list[1]["pages"][i - 1]
-                        target = page["link"] or "https://www.bilibili.com/bangumi/play/ep{}".format(page.get("ep_id"))
-                        self.Download_single(target)
-                    else:
-                        continue
-            self.business_info.emit("媒体视频下载进程结束！")
-        else:
-            self.business_info.emit("未找到视频列表信息。")
+        kind, info = self.search_videoList(self.index_url)
+        if not kind:
+            raise DownloadError("未找到视频列表信息")
+        pages = info["pages"]
+        selected = range(1, len(pages) + 1) if self.d_list[0] == 0 else self.d_list
+        base = self.index_url.split("?")[0]
+
+        def download(index):
+            if type(index) is not int or not 1 <= index <= len(pages):
+                raise DownloadError(f"无效的分集序号：{index}")
+            page = pages[index - 1]
+            url = (f"{base}?p={page['page']}" if kind == 1 else
+                   page["link"] or f"https://www.bilibili.com/bangumi/play/ep{page['ep_id']}")
+            return self.Download_single(url)
+
+        return self._run_batch(((f"第 {index} 项", index) for index in selected), download)
 
     ###################################################################
     # 交互进程初始数据获取函数
     def interact_preinfo(self):
         self.now_interact = {"cid": "", "bvid": "", "session": "", "graph_version": "", "node_id": "", "vname": ""}
         t1 = self.Get_Init_Info(self.index_url)
+        if self._stopped():
+            return 1, {}, {}
         self.index_headers['referer'] = self.index_url
         self.second_headers = self.index_headers
         t2 = self.isInteract()
         if t1[0] or t2[0]:
             return 1, {}, {}
         return 0, self.now_interact
-
-    # Interactive video download
-    def requests_start(self, now_interact, iv_structure):
-        self.now_interact = now_interact
-        self.recursion_for_Download(iv_structure, self.output)
-        self.business_info.emit("下载交互视频完成。")
 
     # 设置预下载信息
     def Set_Structure(self, now_interact, iv_structure):
@@ -714,7 +631,11 @@ class biliWorker(QThread):
     # Interactive video initial information
     def Get_Init_Info(self, url):
         try:
+            if self._stopped():
+                return 1, "节点探查已取消"
             source = parse_source(url, self.api_options)
+            if self._stopped():
+                return 1, "节点探查已取消"
             media = get_media_info(source, self.api_options)
             if media.is_bangumi or not media.bvid or not media.cid:
                 raise DownloadError("交互视频只支持普通 BV 视频")
@@ -728,6 +649,8 @@ class biliWorker(QThread):
 
     # Judge the interactive video.
     def isInteract(self):
+        if self._stopped():
+            return 1, "节点探查已取消"
         make_API = "https://api.bilibili.com/x/player/v2"
         param = {
             'cid': self.now_interact["cid"],
@@ -753,6 +676,8 @@ class biliWorker(QThread):
     # Get interactive video download URL and Dict
     def down_list_make(self, cid_num):
         try:
+            if self._stopped():
+                return False, "下载已取消"
             media = MediaInfo(
                 source=parse_source(self.index_url, self.api_options),
                 title=self.now_interact.get("vname", "交互视频"),
@@ -765,40 +690,22 @@ class biliWorker(QThread):
         except Exception as e:
             return False, str(e)
 
-    # Interactive video download processor (Use recursion algorithm)
-    def recursion_for_Download(self, json_list, output_dir):
-        for ch in json_list:
-            chn = self.name_replace(ch)
-            output = output_dir + "/" + chn
-            video_dir = output + "/" + chn + '_video.m4s'
-            audio_dir = output + "/" + chn + '_audio.m4s'
-            # 新字典判断
-            if json_list[ch]['isChoose']:
-                # if "cid" in json_list[ch]:
-                dic_return = self.down_list_make(json_list[ch]["cid"])
-                # print(dic_return)
-                if not dic_return[0]:
-                    self.business_info.emit("节点（{}）获取下载地址出错".format(ch))
-                    print("[ERROR]BiliWorker.main.biliWorker.recursion_for_Download:", dic_return[1])
-                    return -1
-                _, _, down_dic = dic_return
-                self.second_headers["range"] = down_dic["video"][self.VQuality][2]
-                self.d_processor(down_dic["video"][self.VQuality][1], output, video_dir, "下载视频：" + chn)
-                # 增加是否有音轨判定，若无音轨则直接转换视频文件为MP4
-                has_au = True
-                if down_dic["audio"][self.AQuality][1]:
-                    self.second_headers['range'] = down_dic["audio"][self.AQuality][2]
-                    self.d_processor(down_dic["audio"][self.AQuality][1], output, audio_dir, "下载音频：" + chn)
-                else:
-                    has_au = False
-                if self.synthesis and has_au:
-                    self.business_info.emit('正在启动ffmpeg......')
-                    self.ffmpeg_synthesis(video_dir, audio_dir, output + '/' + chn + '.mp4')
-                else:
-                    os.rename(video_dir, output + '/' + chn + '.mp4')
-            if "choices" in json_list[ch]:
-                self.recursion_for_Download(json_list[ch]["choices"], output)
-        return 0
+    def _selected_nodes(self, tree):
+        stack = [(Path(self.output), name, node) for name, node in reversed(tree.items())]
+        while stack and not self.killprocess:
+            parent, name, node = stack.pop()
+            directory = parent / self.name_replace(name)
+            if node.get("isChoose"):
+                yield name, (directory, node)
+            for child, data in reversed(node.get("choices", {}).items()):
+                stack.append((directory, child, data))
+
+    def _download_node(self, item):
+        directory, node = item
+        result = self.down_list_make(node["cid"])
+        if not result[0]:
+            raise DownloadError(f"获取节点地址失败：{result[1]}")
+        return self._download_video(directory, directory.name, node["cid"], result[2], result[1], interactive=True)
 
     ###################################################################
     # 音频进程
@@ -828,6 +735,8 @@ class biliWorker(QThread):
 
     def AuList_Maker(self, sid, modeNUM):
         list_dict = {"audio": [], "total": 0}
+        if self._stopped():
+            return 0, "下载已取消"
         if modeNUM == 1:
             try:
                 makeURL = "https://www.bilibili.com/audio/music-service-c/web/song/info?sid=" + sid
@@ -857,6 +766,8 @@ class biliWorker(QThread):
             try:
                 pn = 1
                 while True:
+                    if self._stopped():
+                        return 0, "下载已取消"
                     makeURL = "https://www.bilibili.com/audio/music-service-c/web/song/of-menu?sid=" + sid + "&pn=" + str(
                         pn) + "&ps=30"
                     res = request.get(
@@ -915,6 +826,8 @@ class biliWorker(QThread):
 
     # 获取单个音频下载地址
     def Audio_getDownloadList(self, sid):
+        if self._stopped():
+            raise DownloadError("下载已取消")
         make_url = "https://www.bilibili.com/audio/music-service-c/web/url?sid=" + sid
         res = request.get(
             make_url,
@@ -947,85 +860,73 @@ class biliWorker(QThread):
             print("[EXCEPTION]BiliWorker.main.biliWorker.simple_downloader: Simple Download Failed -> ", e)
             self.business_info.emit("附带下载失败：{}".format(url))
 
-    # 音乐下载函数
+    def _download_song(self, song):
+        name = self.name_replace(song["title"])
+        directory = Path(self.output) / name
+        target = directory / (name + ".mp3")
+        urls = self.Audio_getDownloadList(song["sid"])
+        partial = self._fetch_track(target, song["sid"], ("音乐", urls, ""), "下载音乐")
+        if self._stopped():
+            return False
+        self._save_track(partial, target)
+        for key, suffix in (("cover", "_封面.jpg"), ("lyric", "_歌词.lrc")):
+            if song.get(key) and not self._stopped():
+                self.simple_downloader(song[key], str(directory), str(directory / (name + suffix)))
+        return True
+
     def audio_downloader(self):
-        self.second_headers["referer"] = "https://www.bilibili.com/"
-        self.second_headers["sec-fetch-dest"] = 'audio'
-        self.second_headers["sec-fetch-mode"] = 'no-cors'
-        temp_dic = self.search_AUPreinfo(self.index_url)
-        if temp_dic[0] == 0:
-            self.business_info.emit("获取音乐前置信息出错。")
-            return 0
-        try:
-            for index in self.d_list:
-                sp = temp_dic[1]["audio"][index - 1]
-                output_dir = self.output + "/" + self.name_replace(sp["title"])
-                output_name = output_dir + "/" + self.name_replace(sp["title"])
-                self.business_info.emit("正在下载音乐：{}".format(sp["title"]))
-                if sp["cover"] != "":
-                    self.simple_downloader(sp["cover"], output_dir, output_name + "_封面.jpg")
-                if sp["lyric"] != "":
-                    self.simple_downloader(sp["lyric"], output_dir, output_name + "_歌词.lrc")
-                au_downlist = self.Audio_getDownloadList(sp["sid"])
-                self.second_headers["range"] = 'bytes=0-'
-                self.d_processor(au_downlist, output_dir, output_name + ".mp3", "下载音乐")
-            self.business_info.emit("音乐下载进程结束！")
-            return 1
-        except Exception as e:
-            self.business_info.emit("音频下载出错：{}".format(e))
-            print("[EXCEPTION]BiliWorker.main.biliWorker.audio_downloader: Audio Download Failed -> ", e)
-            return 0
+        self.second_headers.update({"referer": "https://www.bilibili.com/",
+                                    "sec-fetch-dest": "audio", "sec-fetch-mode": "no-cors"})
+        found, info = self.search_AUPreinfo(self.index_url)
+        if not found:
+            raise DownloadError("获取音乐前置信息出错")
+        def download(index):
+            if type(index) is not int or not 1 <= index <= len(info["audio"]):
+                raise DownloadError(f"无效的歌曲序号：{index}")
+            return self._download_song(info["audio"][index - 1])
+
+        return self._run_batch(((f"歌曲 {index}", index) for index in self.d_list), download)
 
     ###################################################################
     # 运行线程
     def run(self):
-        # self.reloader()
-        if self.run_model == 0:
-            # 探查资源类型
-            self.interact_info.emit({"state": 0})
-            d = self.interact_preinfo()
-            r = self.show_preDetail()
-            if r == 1:
-                if d[0] == 0:
-                    self.interact_info.emit({"state": 1, "data": d[1]})
-                self.is_finished.emit(1)
-            elif self.Audio_Show:
-                self.is_finished.emit(4)
-            else:
-                self.is_finished.emit(0)
-        elif self.run_model == 1:
-            # 下载非交互视频
-            if self.d_list:
-                # print(1)
-                self.Download_List()
-                if self.killprocess:
-                    self.business_info.emit("下载已终止")
-                self.progr_bar.emit({"finish": 1})
-                self.is_finished.emit(2)
-            else:
-                self.is_finished.emit(2)
-        # elif self.run_model == 2:
-        #     # 交互视频信息读取
-        #     d = self.interact_nodeList()
-        #     if d == {}:
-        #         self.interact_info.emit({"state":-2,"data":{}})
-        #         self.is_finished.emit(3)
-        #     else:
-        #         self.interact_info.emit({"state":2,"nowin":self.now_interact,"ivf":d})
-        elif self.run_model == 3:
-            # 交互视频下载
-            self.requests_start(self.now_interact, self.iv_structure)
-            self.is_finished.emit(3)
-        elif self.run_model == 4:
-            # 音频列表下载
-            if self.d_list:
-                self.audio_downloader()
-                if self.killprocess:
-                    self.business_info.emit("下载已终止")
-                self.progr_bar.emit({"finish": 1})
-                self.is_finished.emit(2)
-            else:
-                self.is_finished.emit(2)
+        result = 0 if self.run_model == 0 else 3 if self.run_model == 3 else 2
+        try:
+            if self._stopped():
+                return
+            if self.run_model == 0:
+                self.interact_info.emit({"state": 0})
+                detail = self.interact_preinfo()
+                if self._stopped():
+                    return
+                found = self.show_preDetail()
+                if self._stopped():
+                    return
+                if found == 1:
+                    if detail[0] == 0:
+                        self.interact_info.emit({"state": 1, "data": detail[1]})
+                    result = 1
+                elif self.Audio_Show:
+                    result = 4
+            elif self.run_model in (1, 3, 4):
+                if self.run_model == 3:
+                    self.second_headers["referer"] = self.index_url
+                    self._run_batch(self._selected_nodes(self.iv_structure), self._download_node)
+                elif not self.d_list:
+                    self.business_info.emit("请先选择下载项")
+                elif self.run_model == 1:
+                    self.Download_List()
+                else:
+                    self.audio_downloader()
+        except Exception as error:
+            if not self.killprocess:
+                message = f"任务失败：{error}"
+                if self.run_model in (1, 3, 4):
+                    message = f"下载结束，成功 0，跳过 0，失败 1\n{message}"
+                self.business_info.emit(message)
+        finally:
+            self.progr_bar.emit({"finish": 1})
+            self.is_finished.emit(result)
 
 #
 # # 下载线程类

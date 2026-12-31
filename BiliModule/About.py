@@ -13,9 +13,11 @@ class AboutWindow(QWidget, Ui_Form):
         super(AboutWindow, self).__init__(parent)
         self.setupUi(self)
         self.Move = False
+        self.cl = None
+        self._closing = False
         # 设置窗口透明
         self.setWindowModality(Qt.ApplicationModal)
-        self.setWindowFlags(Qt.FramelessWindowHint)
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         # 设置鼠标动作位置
         self.m_Position = QPoint(0, 0)
@@ -64,10 +66,29 @@ class AboutWindow(QWidget, Ui_Form):
 
     # 检查版本更新函数
     def check_latest(self):
+        if self._closing or self.cl is not None:
+            return
         self.cl = CheckLatest(Release_INFO[0], indict.get('Proxy'))
+        self.cl.setParent(self)
         self.btn_latest.setEnabled(False)
         self.cl._feedback.connect(self.verShow)
+        self.cl.finished.connect(self._latest_finished)
+        self.cl.finished.connect(self.cl.deleteLater)
         self.cl.start()
+
+    def closeEvent(self, event):
+        self._closing = True
+        if self.cl is not None and self.cl.isRunning():
+            self.cl.requestInterruption()
+            self.btn_latest.setEnabled(False)
+            event.ignore()
+            return
+        event.accept()
+
+    def _latest_finished(self):
+        self.cl = None
+        if self._closing:
+            self.close()
 
     # 打开BUG反馈ISSUE页面
     def callBUG(self):
@@ -75,6 +96,8 @@ class AboutWindow(QWidget, Ui_Form):
 
     # ##### 槽函数 ######
     def verShow(self, inum):
+        if self._closing:
+            return
         if inum == -1:
             self.btn_latest.setEnabled(True)
             self.btn_latest.setText("检查更新")

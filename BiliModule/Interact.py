@@ -1,7 +1,7 @@
 import os, sys
 import json, webbrowser
 from pathlib import Path
-from PySide6.QtCore import Signal, Qt, QPoint, QSize
+from PySide6.QtCore import Signal, Qt, QPoint, QSize, QTimer
 from PySide6.QtWidgets import QWidget, QGraphicsDropShadowEffect, QApplication, QTreeWidgetItem, QVBoxLayout, QCheckBox, \
     QLabel, QListWidgetItem, QFileDialog, QMessageBox
 from PySide6.QtGui import QPixmap
@@ -24,6 +24,8 @@ class biliInteractMainWindow(QWidget, Ui_Form):
     def __init__(self, args, parent=None):
         super(biliInteractMainWindow, self).__init__(parent)
         self.feedback_dict = {}
+        self._closing = False
+        self._feedback_sent = False
         self.setupUi(self)
         self.Move = False
         # 节点树形框字典初始化
@@ -41,7 +43,7 @@ class biliInteractMainWindow(QWidget, Ui_Form):
         self.list_NodeChoose.clear()
         # 设置窗口透明
         self.setWindowModality(Qt.ApplicationModal)
-        self.setWindowFlags(Qt.FramelessWindowHint)
+        self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         # 添加阴影
         effect = QGraphicsDropShadowEffect(self)
@@ -81,17 +83,21 @@ class biliInteractMainWindow(QWidget, Ui_Form):
         self.init_args['cache_path'] = self.cache_Path
         # 初始化缓存系统
         self.IMGCache_SYS = BiliImgCache(self.init_args)
+        self.IMGCache_SYS.setParent(self)
         # 初始化交互视频探查系统
         self.iv_init = biliWorker_interact(self.init_args)
+        self.iv_init.setParent(self)
         self.iv_init.back_result.connect(self.Slot_Handle)
         # 运行初始化信息查询
         self.iv_init.start()
 
     # 更新显示信息
     def renew_show(self):
+        if self._closing:
+            return
         # print(self.treelist_dict)
         # 判断是否需要图片缓存并择机开启图片缓存系统
-        if self.cb_showimage.isChecked() and (not self.IMGCache_SYS.busy):
+        if self.cb_showimage.isChecked() and not self.IMGCache_SYS.isRunning():
             self.IMGCache_SYS.setRecurDict(self.treelist_dict)
             self.IMGCache_SYS.start()
         # 刷新信息框显示
@@ -208,6 +214,8 @@ class biliInteractMainWindow(QWidget, Ui_Form):
 
     # 探查下一节点
     def go_next_node(self):
+        if self._closing or self.iv_init.isRunning():
+            return
         # 获取当前节点信息
         chooses = []
         self.lab_curStatus.setText('正在加载……')
@@ -397,6 +405,8 @@ class biliInteractMainWindow(QWidget, Ui_Form):
         self.close()
 
     def st_recursion(self):
+        if self._closing or self.iv_init.isRunning():
+            return
         if not self.iv_init:
             show_light_message(self, '对象错误', '请关闭并重新载入本窗口！', icon='critical')
             return -1
@@ -423,12 +433,14 @@ class biliInteractMainWindow(QWidget, Ui_Form):
         if self.cb_RSaCC.isChecked():
             mode = 2
             nodeID = self.lab_curNID.text()
-        self.RTWindow = RecurThreadWindow(mode, self.iv_init, nodeID, deep)
+        self.RTWindow = RecurThreadWindow(mode, self.iv_init, nodeID, deep, self)
         self.RTWindow._RSignal.connect(self.Recur_Slot_Handle)
         self.RTWindow.show()
         return 0
 
     def explore_all_nodes(self):
+        if self._closing or self.iv_init.isRunning():
+            return
         if not self.iv_init:
             show_light_message(self, '对象错误', '请关闭并重新载入本窗口！', icon='critical')
             return -1
@@ -443,7 +455,7 @@ class biliInteractMainWindow(QWidget, Ui_Form):
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return -1
-        self.RTWindow = RecurThreadWindow(1, self.iv_init, '', -1)
+        self.RTWindow = RecurThreadWindow(1, self.iv_init, '', -1, self)
         self.RTWindow._RSignal.connect(self.Recur_Slot_Handle)
         self.RTWindow.show()
         return 0
@@ -491,14 +503,36 @@ class biliInteractMainWindow(QWidget, Ui_Form):
 
     # 定义关闭事件
     def closeEvent(self, QCloseEvent):
-        self._Signal.emit(self.feedback_dict)
-        for f in os.listdir(self.cache_Path + "/temp"):
-            if f.endswith('_node.jpg'):
-                os.remove(self.cache_Path + "/temp/" + f)
+        if not self._closing:
+            self._closing = True
+            self.setEnabled(False)
+            if hasattr(self, "RTWindow"):
+                self.RTWindow.close()
+            self.iv_init.requestInterruption()
+            self.iv_init.kill_rthread()
+            self.IMGCache_SYS.requestInterruption()
+        if self.iv_init.isRunning() or self.IMGCache_SYS.isRunning():
+            QCloseEvent.ignore()
+            QTimer.singleShot(50, self.close)
+            return
+        if not self._feedback_sent:
+            self._feedback_sent = True
+            self._Signal.emit(self.feedback_dict)
+            try:
+                for cached in (Path(self.cache_Path) / "temp").glob("*_node.jpg"):
+                    try:
+                        cached.unlink()
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        QCloseEvent.accept()
 
     # ###################### Slot function ##########################
     # 进程反馈信息处理主函数
     def Slot_Handle(self, indict):
+        if self._closing:
+            return
         if indict['code'] == 0:
             # Static variable
             self.base_info["bvid"] = indict['data']['bvid']
@@ -538,6 +572,8 @@ class biliInteractMainWindow(QWidget, Ui_Form):
 
     # 递归线程接收槽函数
     def Recur_Slot_Handle(self, indic):
+        if self._closing:
+            return
         if indic:
             if indic['status'] == 1:
                 self.treelist_dict[self.base_info["vname"]]['choices'] = indic['data']

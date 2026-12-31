@@ -1,13 +1,16 @@
 from etc import *
+from copy import deepcopy
+from pathlib import Path
 from BiliModule.About import AboutWindow
 from BiliModule.Setting import SettingWindow
 from BiliModule.Interact import biliInteractMainWindow
+from BiliModule.config import load_config, save_config
 
 from BiliWorker.main import biliWorker
 from BiliWorker.extra import *
 from PySide6.QtWidgets import QApplication, QMainWindow, QGraphicsDropShadowEffect, QCheckBox, QListWidgetItem, \
-    QFileDialog
-from PySide6.QtCore import Qt, QPoint, QTimer
+    QFileDialog, QWidget
+from PySide6.QtCore import Qt, QPoint, QTimer, QThread
 from UI.biliDownloader import Ui_MainWindow
 
 
@@ -15,6 +18,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     def __init__(self, parent=None):
         super(MainWindow, self).__init__(parent)
         self.setupUi(self)
+        self._closing = False
+        self.tes = None
+        self._worker_result = 0
+        self.config_path = Path(DF_Path) / "setting.conf"
         self.threadBusy = False
         self.Move = False
         self.haveINFO = False
@@ -49,44 +56,26 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.btn_help.clicked.connect(self.forHELP)
         self.btn_about.clicked.connect(self.openAbout)
         # 默认目录
+        config_error = None
         try:
-            with open(DF_Path + '/setting.conf', 'r', encoding='utf-8') as f:
-                tempr = json.loads(f.read())
-                indict["sys"] = tempr["sys"]
-                indict["cookie"] = tempr["cookie"]
-                indict["Output"] = tempr["output"]
-                indict["useProxy"] = tempr["useProxy"]
-                indict["Proxy"] = tempr["Proxy"]
-                if tempr["UseCookie"]:
-                    indict["useCookie"] = True
-                    self.checkBox_usecookie.setChecked(True)
-                else:
-                    indict["useCookie"] = False
-                    self.checkBox_usecookie.setChecked(False)
-                if tempr["synthesis"]:
-                    self.checkBox_sym.setChecked(True)
-                    indict["sym"] = True
-                else:
-                    self.checkBox_sym.setChecked(False)
-                    indict["sym"] = False
-                if tempr.get('dl_err'):
-                    indict['dl_err'] = tempr.get('dl_err')
-                if tempr.get('chunk_size'):
-                    indict['chunk_size'] = tempr.get('chunk_size')
-                if tempr.get('ProxyAuth'):
-                    indict['ProxyAuth']['inuse'] = tempr['ProxyAuth'].get('inuse', False)
-                    indict['ProxyAuth']['usr'] = tempr['ProxyAuth'].get('usr', '')
-                    indict['ProxyAuth']['pwd'] = tempr['ProxyAuth'].get('pwd', '')
-        except:
+            indict.update(load_config(self.config_path))
+        except OSError as error:
+            config_error = error
             indict["Output"] = DF_Path
             indict["sys"] = sys.platform
-            self.checkBox_sym.setChecked(True)
+        self.checkBox_usecookie.setChecked(indict["useCookie"])
+        self.checkBox_sym.setChecked(indict["sym"])
+        self.btn_pause.setEnabled(False)
+        self.btn_stop.setEnabled(False)
         # 部分显示初始化
         self.lineEdit_dir.setText(indict["Output"])
         self.plainTextEdit.setPlainText("欢迎使用Bili Downloader V{}\nRelease at {} ......"
                                         .format(Release_INFO[0], Release_INFO[1]))
+        if config_error is not None:
+            self.plainTextEdit.appendPlainText(f"读取设置失败，已使用默认设置：{config_error}")
+        self.lineEdit_dir.editingFinished.connect(self._save_output)
         # 计时器初始化
-        self.progressBarTimer = QTimer()
+        self.progressBarTimer = QTimer(self)
         self.progressBarTimer.start(100)
         self.progressBarTimer.timeout.connect(self.progress_Show)
 
@@ -114,25 +103,57 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     # 退出事件记录
     def closeEvent(self, QCloseEvent):
-        with open(DF_Path + '/setting.conf', 'w', encoding='utf-8') as f:
-            temp_dict = {
-                "UseCookie": indict["useCookie"],
-                "synthesis": indict["sym"],
-                "cookie": indict["cookie"],
-                "sys": indict["sys"],
-                "output": indict["Output"],
-                "useProxy": indict["useProxy"],
-                "Proxy": indict["Proxy"],
-                "dl_err": indict["dl_err"],
-                "chunk_size": indict["chunk_size"],
-                "ProxyAuth": indict["ProxyAuth"]
-            }
-            f.write(json.dumps(temp_dict, sort_keys=True, indent=4))
-            f.close()
+        if not self._closing:
+            self._closing = True
+            self._save_output()
+            self.setEnabled(False)
+            self.plainTextEdit.appendPlainText("正在停止后台任务，请稍候……")
+            for window in self.findChildren(QWidget):
+                if window.isWindow():
+                    window.close()
+            for thread in self.findChildren(QThread):
+                if thread.isRunning():
+                    thread.requestInterruption()
+                    stop = getattr(thread, "close_process", None) or getattr(thread, "kill_rthread", None)
+                    if stop is not None:
+                        stop()
+        if any(thread.isRunning() for thread in self.findChildren(QThread)):
+            QCloseEvent.ignore()
+            QTimer.singleShot(50, self.close)
+            return
+        self.progressBarTimer.stop()
+        QCloseEvent.accept()
+
+    def _save_settings(self, settings=None):
+        try:
+            save_config(self.config_path, indict if settings is None else settings)
+        except OSError as error:
+            self.plainTextEdit.appendPlainText(f"保存设置失败，原配置文件已保留：{error}")
+            return False
+        return True
+
+    def _save_output(self):
+        indict["Output"] = self.lineEdit_dir.text() or DF_Path
+        self._save_settings()
+
+    def _watch_worker(self):
+        self._worker_result = 0 if self.tes.run_model == 0 else 3 if self.tes.run_model == 3 else 2
+        self.tes.setParent(self)
+        self.tes.is_finished.connect(self._record_worker_result)
+        self.tes.finished.connect(self._worker_finished)
+        self.tes.finished.connect(self.tes.deleteLater)
+
+    def _record_worker_result(self, result):
+        self._worker_result = result
+
+    def _worker_finished(self):
+        self.thread_finished(self._worker_result)
 
     # ###################### BS Part ##########################
     # 资源探查事件函数
     def Get_preInfo(self):
+        if self._closing or self.threadBusy:
+            return
         # print(indict)
         indict["Address"] = self.source_search.text()
         # 无信息状态恢复
@@ -142,12 +163,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self.combo_aq.clear()
         self.media_list.clear()
         # 启动线程
-        self.tes = biliWorker(indict, 0)
+        self.tes = biliWorker(deepcopy(indict), 0)
         self.tes.business_info.connect(self.businINFO_Catch)
         self.tes.vq_list.connect(self.vqulityList)
         self.tes.aq_list.connect(self.aqulityList)
         self.tes.media_list.connect(self.mediaList)
-        self.tes.is_finished.connect(self.thread_finished)
+        self._watch_worker()
         self.tes.interact_info.connect(self.interact_Catch)
         self.btn_search.setEnabled(False)
         self.groupBox.setEnabled(False)
@@ -160,6 +181,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if directory != "":
             self.lineEdit_dir.setText(directory)
             indict["Output"] = directory
+            self._save_settings()
         QApplication.processEvents()
 
     # 使用VIP Cookie事件函数
@@ -168,6 +190,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             indict["useCookie"] = True
         else:
             indict["useCookie"] = False
+        self._save_settings()
 
     # 使用合成处理事件
     def useSym(self):
@@ -175,6 +198,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             indict["sym"] = True
         else:
             indict["sym"] = False
+        self._save_settings()
 
     # 选择全部视频列表处理函数
     def selectALL(self):
@@ -197,7 +221,10 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     # 下载视频按钮事件处理函数
     def download(self):
+        if self._closing or self.threadBusy:
+            return
         if self.haveINFO:
+            self._save_output()
             if self.isInteractive:
                 indict["DownList"] = []
                 indict["VideoQuality"] = self.combo_vq.currentIndex()
@@ -209,7 +236,7 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.btn_stop.setEnabled(False)
                 self.speedCalc(0)
                 # 新代码
-                self.iv_tes = biliInteractMainWindow(indict)
+                self.iv_tes = biliInteractMainWindow(deepcopy(indict), self)
                 self.iv_tes._Signal.connect(self.interact_Page)
                 self.iv_tes.show()
                 # 老代码
@@ -234,12 +261,14 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self.btn_search.setEnabled(False)
                 self.speedCalc(0)
                 if self.isAudio:
-                    self.tes = biliWorker(indict, 4)
+                    self.tes = biliWorker(deepcopy(indict), 4)
                 else:
-                    self.tes = biliWorker(indict, 1)
+                    self.tes = biliWorker(deepcopy(indict), 1)
                 self.tes.business_info.connect(self.businINFO_Catch)
                 self.tes.progr_bar.connect(self.progress_Bar)
-                self.tes.is_finished.connect(self.thread_finished)
+                self._watch_worker()
+                self.btn_pause.setEnabled(True)
+                self.btn_stop.setEnabled(True)
                 self.threadBusy = True
                 self.tes.start()
 
@@ -261,8 +290,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     # 打开高级设置窗口函数
     def set_config(self):
-        if not self.threadBusy:
-            self.setting_win = SettingWindow(indict)
+        if not self.threadBusy and not self._closing:
+            self.setting_win = SettingWindow(indict, self)
             self.setting_win._signal.connect(self.setWindow_catch)
             self.setWindowOPEN = True
             self.setting_win.show()
@@ -273,22 +302,25 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     # 打开关于页面函数
     def openAbout(self):
-        self.about_win = AboutWindow()
+        self.about_win = AboutWindow(self)
         self.about_win.show()
 
     # ###################### Slot function ##########################
     # 交互视频下载页面接收数据槽函数
     def interact_Page(self, indic):
+        if self._closing:
+            return
         if not indic:
             self.plainTextEdit.appendPlainText("交互视频下载已取消")
             self.thread_finished(3)
             QApplication.processEvents()
         else:
             self.plainTextEdit.appendPlainText("交互视频开始下载")
-            # 新代码
+            self.tes = biliWorker(deepcopy(indict), 3)
+            self.tes.business_info.connect(self.businINFO_Catch)
+            self._watch_worker()
             self.tes.progr_bar.connect(self.progress_Bar)
             self.tes.Set_Structure(indic['baseInfo'], indic['indic'])
-            self.tes.model_set(3)
             self.btn_pause.setEnabled(True)
             self.btn_stop.setEnabled(True)
             self.threadBusy = True
@@ -402,6 +434,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
     # 下载线程结束信号接收槽函数
     def thread_finished(self, inum):
         self.threadBusy = False
+        self.btn_pause.setText("暂停下载")
+        self.btn_pause.setEnabled(False)
+        self.btn_stop.setEnabled(False)
+        if self._closing:
+            return
         if inum == 1:
             self.haveINFO = True
             self.btn_search.setEnabled(True)
@@ -422,8 +459,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         elif inum == 3:
             self.btn_download.setEnabled(True)
             self.btn_search.setEnabled(True)
-            self.btn_pause.setEnabled(True)
-            self.btn_stop.setEnabled(True)
         elif inum == 4:
             self.haveINFO = True
             self.btn_search.setEnabled(True)
@@ -432,11 +467,11 @@ class MainWindow(QMainWindow, Ui_MainWindow):
 
     # 高级设置窗口交互接收槽函数
     def setWindow_catch(self, in_dict):
-        global indict
         if in_dict["code"] == 1:
-            indict = in_dict["indict"]
+            if not self._save_settings(in_dict["indict"]):
+                return
+            indict.update(deepcopy(in_dict["indict"]))
             self.plainTextEdit.appendPlainText('设置成功！')
-            QApplication.processEvents()
         elif in_dict["code"] == 0:
             self.setWindowOPEN = False
         else:
